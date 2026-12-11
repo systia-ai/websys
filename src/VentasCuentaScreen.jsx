@@ -35,6 +35,7 @@ import {
   aplicarCuentaPagadaActiva,
   formatMontoCuenta,
   sincronizarEstatusCuentaPorSaldo,
+  cuentaTotalesYaSincronizados,
   totalesVisiblesCuenta,
   totalVentaSyncDesdeLineas,
   lineasCuentaTienenMovimientos,
@@ -775,6 +776,18 @@ export default function VentasCuentaScreen({
     try {
       const fallbackTotal = Number(cuentaInfo?.total ?? cuentaInicial?.total ?? 0)
       const totalSync = totalVentaSyncDesdeLineas(lineasUi, fallbackTotal)
+      const estFijado =
+        estatusElegidoManualRef.current || String(cuentaInfo?.estatus ?? cuentaInicial?.estatus ?? '').trim().toUpperCase()
+      const baseCuenta = cuentaInfo ?? cuentaInicial ?? { id: cuentaId }
+      if (estFijado === 'LIQUIDADA' || estFijado === 'PAGADA') {
+        const patchPrevio = {
+          total: totalSync,
+          saldo: 0,
+          estatus: estFijado,
+          fecha_liquidada: estFijado === 'LIQUIDADA' ? baseCuenta?.fecha_liquidada ?? null : null,
+        }
+        if (cuentaTotalesYaSincronizados(baseCuenta, patchPrevio)) return
+      }
       let pagosSync = pagosDesdeLineas(lineasUi)
       if (supabase) {
         const { data: pagosDb, error: ePag } = await supabase
@@ -783,15 +796,12 @@ export default function VentasCuentaScreen({
           .eq('cuenta_id', cuentaId)
         if (!ePag && (pagosDb ?? []).length > 0) pagosSync = pagosDb
       }
-      const estFijado =
-        estatusElegidoManualRef.current || String(cuentaInfo?.estatus ?? cuentaInicial?.estatus ?? '').trim().toUpperCase()
       if (estFijado === 'LIQUIDADA' || estFijado === 'PAGADA') {
-        const pagado = sumMontoPagos(pagosSync)
         const patch = {
           total: totalSync,
           saldo: 0,
           estatus: estFijado,
-          fecha_liquidada: estFijado === 'LIQUIDADA' ? cuentaInfo?.fecha_liquidada ?? new Date().toISOString() : null,
+          fecha_liquidada: estFijado === 'LIQUIDADA' ? baseCuenta?.fecha_liquidada ?? new Date().toISOString() : null,
         }
         if (supabase) {
           await actualizarCuentaSupabase(supabase, cuentaId, patch)
@@ -819,14 +829,22 @@ export default function VentasCuentaScreen({
         return
       }
       if (supabase) {
-        const base = cuentaInfo ?? cuentaInicial ?? { id: cuentaId }
         const actualizada = await sincronizarEstatusCuentaPorSaldo(
           supabase,
-          { ...base, total: totalSync },
+          baseCuenta,
           pagosSync,
           { totalVenta: totalSync },
         )
-        setCuentaInfo(actualizada)
+        if (
+          !cuentaTotalesYaSincronizados(baseCuenta, {
+            total: actualizada?.total,
+            saldo: actualizada?.saldo,
+            estatus: actualizada?.estatus,
+            fecha_liquidada: actualizada?.fecha_liquidada,
+          })
+        ) {
+          setCuentaInfo(actualizada)
+        }
       } else {
         const list = readLs(LS_CUENTAS, [])
         const prev = list.find((c) => sameId(c.id, cuentaId)) ?? { id: cuentaId }
@@ -863,11 +881,18 @@ export default function VentasCuentaScreen({
     [supabase, cuentaId, lineas, cuentaInfo, cuentaInicial, onError, recargarCuentaInfoDesdeServidor, ordenVinculadaId],
   )
 
+  const persistirTotalCuentaRef = useRef(persistirTotalCuenta)
+  persistirTotalCuentaRef.current = persistirTotalCuenta
+
+  // No depender de persistirTotalCuenta: al guardar cambia cuentaInfo, la función
+  // se recrea y el efecto volvería a escribir la misma cuenta en bucle.
   useEffect(() => {
-    if (!esCuentaExistente || loading) return
-    const t = setTimeout(() => void persistirTotalCuenta(), 600)
+    if (!esCuentaExistente || loading) return undefined
+    const t = setTimeout(() => {
+      void persistirTotalCuentaRef.current?.()
+    }, 600)
     return () => clearTimeout(t)
-  }, [totalCargos, esCuentaExistente, loading, persistirTotalCuenta])
+  }, [cuentaId, totalCargos, esCuentaExistente, loading])
 
   async function crearCuentaVacia() {
     if (!cliente.id) {

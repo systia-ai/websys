@@ -1752,6 +1752,23 @@ function patchTotalesSaldoCuenta(totalVenta, saldo, extras = {}) {
   }
 }
 
+function montoCuentaCercano(a, b) {
+  return Math.abs(Number(a ?? 0) - Number(b ?? 0)) < 0.01
+}
+
+/** True si total, saldo, estatus y fecha de liquidación ya son los del patch. */
+export function cuentaTotalesYaSincronizados(cuenta, patch) {
+  if (!cuenta || !patch) return false
+  const est = String(cuenta.estatus ?? '').trim().toUpperCase()
+  const estDeseado = String(patch.estatus ?? '').trim().toUpperCase()
+  if (est !== estDeseado) return false
+  if (!montoCuentaCercano(cuenta.total, patch.total)) return false
+  if (cuenta.saldo == null || cuenta.saldo === '' || Number.isNaN(Number(cuenta.saldo))) return false
+  if (!montoCuentaCercano(cuenta.saldo, patch.saldo)) return false
+  if (estDeseado === 'LIQUIDADA') return cuenta.fecha_liquidada != null
+  return cuenta.fecha_liquidada == null
+}
+
 /**
  * Ajusta PENDIENTE / LIQUIDADA según el adeudo real.
  * - Anticipo sin productos: queda PENDIENTE (no se auto-marca liquidada).
@@ -1780,15 +1797,7 @@ export async function sincronizarEstatusCuentaPorSaldo(
 
   // Hay adeudo (p. ej. agregaron producto tras anticipo o cuenta mal liquidada).
   if (adeudo > 0.01) {
-    const saldoDb = saldoDesdeCuenta(cuenta, pagos)
-    if (
-      est === 'PENDIENTE' &&
-      cuenta.fecha_liquidada == null &&
-      Math.abs(Number(cuenta.total ?? 0) - totalVenta) < 0.01 &&
-      Math.abs(saldoDb - adeudo) < 0.01
-    ) {
-      return cuenta
-    }
+    if (cuentaTotalesYaSincronizados(cuenta, patchPendiente)) return cuenta
     if (supabase) {
       await actualizarCuentaSupabase(supabase, cuenta.id, patchPendiente)
     }
@@ -1811,7 +1820,8 @@ export async function sincronizarEstatusCuentaPorSaldo(
       estatus: 'PENDIENTE',
       fecha_liquidada: null,
     })
-    if (supabase && Number(cuenta.saldo ?? -1) !== 0) {
+    if (cuentaTotalesYaSincronizados(cuenta, patchSoloSaldo)) return cuenta
+    if (supabase) {
       await actualizarCuentaSupabase(supabase, cuenta.id, patchSoloSaldo)
     }
     return { ...cuenta, ...patchSoloSaldo }
@@ -1827,6 +1837,7 @@ export async function sincronizarEstatusCuentaPorSaldo(
       estatus: 'PAGADA',
       fecha_liquidada: null,
     })
+    if (cuentaTotalesYaSincronizados(cuenta, patchPagada)) return cuenta
     if (supabase) {
       await actualizarCuentaSupabase(supabase, cuenta.id, patchPagada)
     }
@@ -1841,10 +1852,14 @@ export async function sincronizarEstatusCuentaPorSaldo(
       fecha_liquidada: cuenta.fecha_liquidada ?? nowLiq,
       updated_at: nowLiq,
     })
-    const totalDesactualizado = Math.abs(Number(cuenta.total ?? 0) - totalVenta) > 0.01
-    const saldoDesactualizado = Math.abs(saldoDesdeCuenta(cuenta, pagos)) > 0.01
-    if (!totalDesactualizado && !saldoDesactualizado) {
-      return { ...cuenta, ...patchLiq }
+    if (
+      cuentaTotalesYaSincronizados(cuenta, {
+        total: totalVenta,
+        saldo: 0,
+        estatus: 'LIQUIDADA',
+      })
+    ) {
+      return cuenta
     }
     if (supabase) {
       await actualizarCuentaSupabase(supabase, cuenta.id, patchLiq)
@@ -1857,6 +1872,7 @@ export async function sincronizarEstatusCuentaPorSaldo(
     estatus: 'PENDIENTE',
     fecha_liquidada: null,
   })
+  if (cuentaTotalesYaSincronizados(cuenta, patchSoloSaldo)) return cuenta
   if (supabase) {
     await actualizarCuentaSupabase(supabase, cuenta.id, patchSoloSaldo)
   }

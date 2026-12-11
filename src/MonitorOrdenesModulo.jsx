@@ -49,6 +49,50 @@ const LS_CLIENTES = 'sistefix_local_clientes'
 const LS_EQUIPOS = 'sistefix_local_equipos'
 const LS_CUENTAS = 'sistefix_local_cuentas'
 const LS_PAGOS = 'sistefix_local_pagosclientes'
+
+/** Columnas que el listado, los filtros y el aviso de notificación realmente leen. */
+const SELECT_REP_MONITOR =
+  'id,equipo_id,cliente_id,tecnico,estatus,descripcion_equipo,problemas_reportados,descripcion_solucion,tipo_reparacion,folio_epson,fecha_creacion,fecha_ingreso,fecha_revision,fecha_reparado,fecha_sin_reparacion,fecha_entrega,fecha_baja,verificado_entrega,fecha_verificacion_entrega,bitacora'
+const SELECT_CLIENTE_MONITOR = 'id,nombre,telefono,domicilio,correo'
+const SELECT_EQUIPO_MONITOR = 'id,serie,tipo_equipo,descripcion,tipo_reparacion,cliente_id'
+const SELECT_CUENTA_MONITOR = 'id,cliente_id,repara_id,estatus,total,saldo,fecha_liquidada,created_at'
+const SELECT_PAGO_MONITOR = 'id,cuenta_id,created_at'
+
+async function fetchPagosParaEntregasSinFecha(supabase, reps, cuentasRows) {
+  const sinFecha = new Set()
+  for (const rep of reps ?? []) {
+    if (!estatusEsEntregado(rep?.estatus)) continue
+    if (aYmdLocalDesdeRaw(rep?.fecha_entrega)) continue
+    if (rep?.id != null) sinFecha.add(String(rep.id))
+  }
+  if (!sinFecha.size) return []
+  const ids = []
+  const vistos = new Set()
+  for (const cuenta of cuentasRows ?? []) {
+    const rid = cuenta?.repara_id ?? cuenta?.reparacion_id
+    if (rid == null || !sinFecha.has(String(rid)) || cuenta?.id == null) continue
+    const key = String(cuenta.id)
+    if (vistos.has(key)) continue
+    vistos.add(key)
+    ids.push(cuenta.id)
+  }
+  if (!ids.length) return []
+  const bloques = []
+  const tam = 100
+  for (let i = 0; i < ids.length; i += tam) {
+    const slice = ids.slice(i, i + tam)
+    const rows = await fetchAllRows(() =>
+      supabase
+        .from('pagosclientes')
+        .select(SELECT_PAGO_MONITOR)
+        .in('cuenta_id', slice)
+        .order('id', { ascending: true }),
+    )
+    bloques.push(...rows)
+  }
+  return bloques
+}
+
 function readLs(key, fallback) {
   try {
     return JSON.parse(localStorage.getItem(key) ?? JSON.stringify(fallback))
@@ -355,50 +399,82 @@ export default function MonitorOrdenesModulo({
   const [avisosExpandido, setAvisosExpandido] = useState(false)
   const [filtroAvisoActivo, setFiltroAvisoActivo] = useState(null)
   const filtrosAntesAvisoRef = useRef(null)
+  const onErrorRef = useRef(onError)
+  onErrorRef.current = onError
 
   const cargarTodo = useCallback(async () => {
-    setLoading(true)
-    try {
-      if (supabase) {
-        const [reps, clientesRows, equiposRows, cuentasRows, pagosRows] = await Promise.all([
-          fetchAllRows(() => supabase.from('reparaciones').select('*').order('id', { ascending: true })),
-          fetchAllRows(() => supabase.from('clientes').select('*').order('id', { ascending: true })),
-          fetchAllRows(() => supabase.from('equipos').select('*').order('id', { ascending: true })),
-          fetchAllRows(() => supabase.from('cuentas').select('*').order('id', { ascending: true })).catch((e) => {
-            console.warn('Monitor: no se cargaron cuentas para fechas de entrega:', e.message)
-            return []
-          }),
-          fetchAllRows(() => supabase.from('pagosclientes').select('*').order('id', { ascending: true })).catch((e) => {
-            console.warn('Monitor: no se cargaron pagos para fechas de entrega:', e.message)
-            return []
-          }),
-        ])
-        setReparaciones(reps)
-        setClientes(clientesRows.map((x) => normalizeClienteRow(x)))
-        setEquipos(equiposRows)
-        setCuentas(cuentasRows)
-        setPagos(pagosRows)
-      } else {
-        setReparaciones(readLs(LS_REP, []))
-        setClientes(readLs(LS_CLIENTES, []).map((x) => normalizeClienteRow(x)))
-        setEquipos(readLs(LS_EQUIPOS, []))
-        setCuentas(readLs(LS_CUENTAS, []))
-        setPagos(readLs(LS_PAGOS, []))
+    if (supabase) {
+      const [reps, clientesRows, equiposRows, cuentasRows] = await Promise.all([
+        fetchAllRows(() =>
+          supabase.from('reparaciones').select(SELECT_REP_MONITOR).order('id', { ascending: true }),
+        ),
+        fetchAllRows(() =>
+          supabase.from('clientes').select(SELECT_CLIENTE_MONITOR).order('id', { ascending: true }),
+        ),
+        fetchAllRows(() =>
+          supabase.from('equipos').select(SELECT_EQUIPO_MONITOR).order('id', { ascending: true }),
+        ),
+        fetchAllRows(() =>
+          supabase
+            .from('cuentas')
+            .select(SELECT_CUENTA_MONITOR)
+            .not('repara_id', 'is', null)
+            .order('id', { ascending: true }),
+        ).catch((e) => {
+          console.warn('Monitor: no se cargaron cuentas para fechas de entrega:', e.message)
+          return []
+        }),
+      ])
+      let pagosRows = []
+      try {
+        pagosRows = await fetchPagosParaEntregasSinFecha(supabase, reps, cuentasRows)
+      } catch (e) {
+        console.warn('Monitor: no se cargaron pagos para fechas de entrega:', e.message)
       }
-    } catch (e) {
-      onError?.(`Error al cargar monitor: ${e.message}`)
-      setReparaciones([])
-      setClientes([])
-      setEquipos([])
-      setCuentas([])
-      setPagos([])
-    } finally {
-      setLoading(false)
+      return {
+        reparaciones: reps,
+        clientes: clientesRows.map((x) => normalizeClienteRow(x)),
+        equipos: equiposRows,
+        cuentas: cuentasRows,
+        pagos: pagosRows,
+      }
     }
-  }, [supabase, onError])
+    return {
+      reparaciones: readLs(LS_REP, []),
+      clientes: readLs(LS_CLIENTES, []).map((x) => normalizeClienteRow(x)),
+      equipos: readLs(LS_EQUIPOS, []),
+      cuentas: readLs(LS_CUENTAS, []),
+      pagos: readLs(LS_PAGOS, []),
+    }
+  }, [supabase])
 
   useEffect(() => {
+    let cancelado = false
+    setLoading(true)
     void cargarTodo()
+      .then((data) => {
+        if (cancelado) return
+        setReparaciones(data.reparaciones)
+        setClientes(data.clientes)
+        setEquipos(data.equipos)
+        setCuentas(data.cuentas)
+        setPagos(data.pagos)
+      })
+      .catch((e) => {
+        if (cancelado) return
+        onErrorRef.current?.(`Error al cargar monitor: ${e.message}`)
+        setReparaciones([])
+        setClientes([])
+        setEquipos([])
+        setCuentas([])
+        setPagos([])
+      })
+      .finally(() => {
+        if (!cancelado) setLoading(false)
+      })
+    return () => {
+      cancelado = true
+    }
   }, [cargarTodo])
 
   useEffect(() => {
